@@ -197,7 +197,7 @@ def slot_fields(obj):
         "date": norm_date(pick(obj, "Date", "SlotDate", "SessionDate", "StartDate", "Day", "Slot_Date")),
         "start": norm_time(pick(obj, "StartTime", "SlotStartTime", "TimeStart", "Start", "Slot_StartTime", "Time")),
         "end": norm_time(pick(obj, "EndTime", "SlotEndTime", "TimeEnd", "End", "Slot_EndTime")),
-        "room": clean(pick(obj, "Location", "Room", "RoomName", "SlotLocation", "Slot_Location",
+        "room": clean(pick(obj, "Room_Name", "Location", "Room", "RoomName", "SlotLocation", "Slot_Location",
                            "LocationName", "Place", "Venue")),
     }
     if not isinstance(obj, dict):
@@ -212,7 +212,7 @@ def slot_fields(obj):
             out["end"] = norm_time(v)
         if not out["start"] and "start" in kl and norm_time(v) and "date" not in kl:
             out["start"] = norm_time(v)
-        if not out["room"] and re.search(r"room|location|venue", kl) and not re.search(r"id$|url|map", kl):
+        if not out["room"] and re.search(r"room|location|venue", kl) and not re.search(r"id$|url|map|capacity|disable|exclude|multi|setup|floor", kl) and not str(v).strip().isdigit():
             out["room"] = clean(v)
     return out
 
