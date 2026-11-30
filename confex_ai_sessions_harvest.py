@@ -340,7 +340,7 @@ def valid_room(r):
 def finalize_times(sessions, presentations, slots_by_paper, slots_by_session=None):
     """Schedule rules:
     - A talk's date/start/end/room come only from its own SlotData record.
-    - A session's date and start come from its talks (or, with no talks, from its SlotData).
+    - A session's date and start come from its own SlotData (else from its talks, else other slots).
     - A session's own SlotData can supply its end and room, only if they are plausible.
     - Ends not in the data are inferred and flagged in *_estimated fields.
     - A 'room' used by two different sessions at the same date and start is not a real room; it is dropped."""
@@ -373,11 +373,11 @@ def finalize_times(sessions, presentations, slots_by_paper, slots_by_session=Non
         own = s.get("_slot") or {}
         extra = [sl for sl in slots_by_session.get(s["session_id"], []) if valid_time(norm_time(sl.get("start")))]
         poster = "poster" in (s.get("type") or "").lower()
-        if timed:
+        if valid_time(norm_time(own.get("start"))) and own.get("date"):
+            s["date"], s["start"] = norm_date(own["date"]), norm_time(own["start"])
+        elif timed:
             s["date"] = min(x["date"] for x in timed)
             s["start"] = min(x["time"] for x in timed if x["date"] == s["date"])
-        elif valid_time(norm_time(own.get("start"))) and own.get("date"):
-            s["date"], s["start"] = norm_date(own["date"]), norm_time(own["start"])
         elif extra:
             first = min(extra, key=lambda sl: (norm_date(sl.get("date")), norm_time(sl.get("start"))))
             s["date"], s["start"] = norm_date(first.get("date")), norm_time(first.get("start"))
@@ -694,6 +694,15 @@ def orcid(role):
     m = re.search(r"\d{4}-\d{4}-\d{4}-\d{3}[\dX]", v)
     return m.group(0) if m else ""
 
+def paper_number(p):
+    return clean(pick(p, "FinalPaperNumber", "PaperNumber", "Number", "AbstractNumber"))
+
+def belongs_to(p, session_number):
+    """A paper numbered for another session (e.g. 'IN13B-01' listed under IN11D) belongs there, not here.
+    Unnumbered papers, and sessions without a number, are kept."""
+    num = paper_number(p)
+    return not (num and session_number and "-" in num and num.rsplit("-", 1)[0] != session_number)
+
 def harvest_session(cx, s, sections, review, rules):
     sid = s["_url"]
     row = session_row(cx, s, sections)
@@ -710,8 +719,14 @@ def harvest_session(cx, s, sections, review, rules):
             "matched_terms": review.get("matched_terms", ""), "source": review.get("source", "")}
     papers, slots, seen = [], {}, set()
     session_slots = []
-    for c in children_of(cx, s):
+    sid_num = sid.split("/")[-1]
+    kids = children_of(cx, s)
+    for c in kids:
         if is_slot(c):
+            # Confex can list a paper under two sessions (e.g. an oral talk also inside a poster session),
+            # each with its own SlotData: keep only the slots that belong to this session.
+            if str(c.get("Session_id") or sid_num) != sid_num:
+                continue
             pid = slot_paper_id(c)
             if pid:
                 slots[pid] = slot_fields(c)
@@ -721,7 +736,10 @@ def harvest_session(cx, s, sections, review, rules):
                 continue
             if clean(pick(c, "GoodType")).lower() == "break":
                 continue
+            if not belongs_to(c, row["number"]):
+                continue  # listed here, but numbered for another session: harvested there instead
             seen.add(c["_url"]); papers.append(c)
+    slots = {pid: sl for pid, sl in slots.items() if pid in seen}
     pres, authors = [], []
     for p in papers:
         pid = p["_url"]
@@ -738,7 +756,7 @@ def harvest_session(cx, s, sections, review, rules):
         labels, _, _ = match_terms(title + " " + abstract, rules)
         pres.append({
             "paper_id": pid,
-            "paper_number": clean(pick(p, "FinalPaperNumber", "PaperNumber", "Number", "AbstractNumber")),
+            "paper_number": paper_number(p),
             "title": title, "presenter": "; ".join(presenters) or (names[0] if names else ""),
             "authors": "; ".join(names), "affiliations": "; ".join(affs),
             "author_affiliations": " | ".join(f"{person_name(r)}: {affiliation(r)}" for r in roles if person_name(r)),
