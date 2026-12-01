@@ -267,7 +267,7 @@ def valid_room(r):
 def finalize_times(sessions, presentations, slots_by_paper, slots_by_session=None):
     """Schedule rules:
     - A talk's date/start/end/room come only from its own SlotData record.
-    - A session's date and start come from its talks (or, with no talks, from its SlotData).
+    - A session's date and start come from its own SlotData (else from its talks, else other slots).
     - A session's own SlotData can supply its end and room, only if they are plausible.
     - Ends not in the data are inferred and flagged in *_estimated fields.
     - A 'room' used by two different sessions at the same date and start is not a real room; it is dropped."""
@@ -300,11 +300,11 @@ def finalize_times(sessions, presentations, slots_by_paper, slots_by_session=Non
         own = s.get("_slot") or {}
         extra = [sl for sl in slots_by_session.get(s["session_id"], []) if valid_time(norm_time(sl.get("start")))]
         poster = "poster" in (s.get("type") or "").lower()
-        if timed:
+        if valid_time(norm_time(own.get("start"))) and own.get("date"):
+            s["date"], s["start"] = norm_date(own["date"]), norm_time(own["start"])
+        elif timed:
             s["date"] = min(x["date"] for x in timed)
             s["start"] = min(x["time"] for x in timed if x["date"] == s["date"])
-        elif valid_time(norm_time(own.get("start"))) and own.get("date"):
-            s["date"], s["start"] = norm_date(own["date"]), norm_time(own["start"])
         elif extra:
             first = min(extra, key=lambda sl: (norm_date(sl.get("date")), norm_time(sl.get("start"))))
             s["date"], s["start"] = norm_date(first.get("date")), norm_time(first.get("start"))
@@ -332,6 +332,8 @@ def finalize_times(sessions, presentations, slots_by_paper, slots_by_session=Non
     # A room can't host two sessions at once: drop room values that collide.
     seen, bad = {}, set()
     for s in sessions:
+        if "poster" in (s.get("type") or "").lower():
+            continue  # poster halls are legitimately shared by parallel poster sessions
         for r in filter(None, (x.strip() for x in s["room"].split(";"))):
             k = (r, s["date"], s["start"])
             if s["start"] and k in seen and seen[k] != s["session_id"]:
@@ -440,6 +442,15 @@ def to_minutes(t):
         h = 0
     return h * 60 + mi
 
+def paper_number(p):
+    return clean(pick(p, "FinalPaperNumber", "PaperNumber", "Number", "AbstractNumber"))
+
+def belongs_to(p, session_number):
+    """A paper numbered for another session (e.g. 'J3.2' listed under 4A) belongs there, not here.
+    Unnumbered papers, numbers without a session prefix, and sessions without a number are kept."""
+    m = re.match(r"^(.+)[.-][^.-]+$", paper_number(p))
+    return not (m and session_number and m.group(1) != session_number)
+
 def harvest(cx, program_id):
     program = cx.get(f"Program/{program_id}")
     if not isinstance(program, dict):
@@ -471,16 +482,24 @@ def harvest(cx, program_id):
         for key in list_keys(s, "Paper") + list_keys(s, "SlotData"):
             if key.startswith("ChildList_"):
                 children.extend(cx.get_children(s, key))
-        papers, seen_p = [], set()
+        papers, seen_p, own_slots = [], set(), {}
+        sid_num = sid.split("/")[-1]
         for c in children:
             if is_slot(c):
+                # Confex can list a paper under two sessions, each with its own SlotData:
+                # keep only the slots that belong to this session.
+                if str(c.get("Session_id") or sid_num) != sid_num:
+                    continue
                 pid_ = slot_paper_id(c)
                 if pid_:
-                    slots_by_paper[pid_] = slot_fields(c)
+                    own_slots[pid_] = slot_fields(c)
                 slots_by_session.setdefault(sid, []).append(slot_fields(c))
             elif isinstance(c, dict) and c.get("_url", "").startswith("Paper/") and c["_url"] not in seen_p:
+                if not belongs_to(c, number):
+                    continue  # listed here, but numbered for another session: harvested there instead
                 seen_p.add(c["_url"])
                 papers.append(c)
+        slots_by_paper.update({k: v for k, v in own_slots.items() if k in seen_p})
         print(f"  [{i}/{len(raw_sessions)}] {number or sid}: {title[:70]}  ({len(papers)} papers)")
 
         sess = {
@@ -508,7 +527,7 @@ def harvest(cx, program_id):
                     affs.append(a)
             presentations.append({
                 "paper_id": pid,
-                "paper_number": clean(pick(p, "FinalPaperNumber", "PaperNumber", "Number", "AbstractNumber")),
+                "paper_number": paper_number(p),
                 "title": clean(pick(p, "Title", "label")),
                 "presenter": "; ".join(presenters) or (names[0] if names else ""),
                 "authors": "; ".join(names),
